@@ -1,6 +1,8 @@
 import { ChildProcess, execFileSync, spawn } from "child_process";
 import chalk from "chalk";
 import { DeployStep, Plan, WaitStep } from "./common";
+import { ModuleGraph } from "./graph";
+import { Planner } from "./planner";
 import { toK8sYaml } from "./utils";
 
 export interface WaitRunner {
@@ -17,6 +19,28 @@ export abstract class Runner implements WaitRunner, DeployRunner {
 
   async run(plan: Plan) {
     console.log("# Execution");
+    await this.runSteps(plan);
+  }
+
+  // Each module starts once every module it depends on has finished, so a wait holds back only its dependents.
+  async runGraph(graph: ModuleGraph, planner: Planner) {
+    console.log("# Execution");
+    const runs: Record<string, Promise<void>> = {};
+    const runModule = (name: string): Promise<void> =>
+      (runs[name] ??= Promise.all(graph.modules[name].deps.map(runModule)).then(async () =>
+        this.runSteps(await planner.toPlan(graph.modules[name]))
+      ));
+    try {
+      await Promise.all(Object.keys(graph.modules).map(runModule));
+    } catch (err) {
+      this.abort();
+      throw err;
+    }
+  }
+
+  abort() {}
+
+  private async runSteps(plan: Plan) {
     for (const step of plan) {
       switch (step.type) {
         case "wait": {
@@ -24,7 +48,7 @@ export abstract class Runner implements WaitRunner, DeployRunner {
             `Started to wait for "${step.wait.kind}/${step.wait.name}" in module "${step.module}"`;
           console.log(chalk.yellow(msg));
           await this.wait(step);
-          console.log(chalk.green("====> Success"));
+          console.log(chalk.green(`====> Success: waited for "${step.wait.kind}/${step.wait.name}"`));
           break;
         }
 
@@ -33,7 +57,7 @@ export abstract class Runner implements WaitRunner, DeployRunner {
             `Started to deploy "${step.object.kind}/${step.object.metadata?.name}" in module "${step.module}"`;
           console.log(chalk.blue(msg));
           await this.deploy(step);
-          console.log(chalk.green("====> Success"));
+          console.log(chalk.green(`====> Success: deployed "${step.object.kind}/${step.object.metadata?.name}"`));
           break;
         }
       }
@@ -56,6 +80,8 @@ export class KubeRunner extends Runner {
 
   static KUBECTL_BIN = "kubectl";
 
+  private running = new Set<ChildProcess>();
+
   constructor(
     kubeCtx: string = "",
     namespace: string = "default",
@@ -72,6 +98,31 @@ export class KubeRunner extends Runner {
     return args;
   }
 
+  private spawnKubectl(args: string[], input?: string): ChildProcess {
+    const child = spawn(KubeRunner.KUBECTL_BIN, args, {
+      stdio: [input === undefined ? "ignore" : "pipe", "inherit", "inherit"],
+    });
+    this.running.add(child);
+    child.on("exit", () => this.running.delete(child));
+    if (input !== undefined) child.stdin?.end(input);
+    return child;
+  }
+
+  private kubectl(args: string[], input?: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const child = this.spawnKubectl(args, input);
+      child.on("error", reject);
+      child.on("exit", (exitCode) => {
+        if (exitCode === 0) resolve();
+        else reject(new Error(`kubectl ${args.join(" ")} exited with ${exitCode}`));
+      });
+    });
+  }
+
+  override abort() {
+    for (const child of this.running) child.kill();
+  }
+
   async waitForJob(name: string, timeout: number = 300) {
     const args = [...this.commonArgs(), "wait"];
     args.push(`--timeout=${timeout}s`);
@@ -80,9 +131,7 @@ export class KubeRunner extends Runner {
     const children: ChildProcess[] = [];
     return new Promise<void>((resolve, reject) => {
       const completeArgs = [...args, "--for=condition=complete", `job/${name}`];
-      const c1 = spawn(KubeRunner.KUBECTL_BIN, completeArgs, {
-        stdio: ["ignore", "inherit", "inherit"],
-      });
+      const c1 = this.spawnKubectl(completeArgs);
       c1.on("exit", (exitCode) => {
         if (exitCode === 0) {
           resolve();
@@ -93,9 +142,7 @@ export class KubeRunner extends Runner {
       children.push(c1);
 
       const failedArgs = [...args, "--for=condition=failed", `job/${name}`];
-      const c2 = spawn(KubeRunner.KUBECTL_BIN, failedArgs, {
-        stdio: ["ignore", "inherit", "inherit"],
-      });
+      const c2 = this.spawnKubectl(failedArgs);
       c2.on("exit", (exitCode) => {
         if (exitCode === 0) {
           reject(`job "${name}" failed`);
@@ -115,9 +162,7 @@ export class KubeRunner extends Runner {
     const args = [...this.commonArgs(), "rollout", "status"];
     args.push(`--timeout=${timeout}s`);
     args.push(`${kind}/${name}`);
-    execFileSync(KubeRunner.KUBECTL_BIN, args, {
-      stdio: ["ignore", "inherit", "inherit"],
-    });
+    return this.kubectl(args);
   }
 
   waitForFdbCluster(name: string, timeout: number = 300) {
@@ -125,9 +170,7 @@ export class KubeRunner extends Runner {
     args.push(`--timeout=${timeout}s`);
     args.push(`--for=jsonpath={.status.health.available}=true`);
     args.push(`foundationdbclusters/${name}`);
-    execFileSync(KubeRunner.KUBECTL_BIN, args, {
-      stdio: ["ignore", "inherit", "inherit"],
-    });
+    return this.kubectl(args);
   }
 
   waitForDoriscluster(name: string, timeout: number = 300) {
@@ -135,9 +178,7 @@ export class KubeRunner extends Runner {
     args.push(`--timeout=${timeout}s`);
     args.push(`--for=jsonpath={.status.clusterHealth.health}=green`);
     args.push(`dorisdisaggregatedclusters/${name}`);
-    execFileSync(KubeRunner.KUBECTL_BIN, args, {
-      stdio: ["ignore", "inherit", "inherit"],
-    });
+    return this.kubectl(args);
   }
 
   async wait(w: WaitStep) {
@@ -149,19 +190,19 @@ export class KubeRunner extends Runner {
 
       case "deployment":
       case "statefulset": {
-        this.waitForRollout(w.wait.name, w.wait.kind, w.wait.timeout);
+        await this.waitForRollout(w.wait.name, w.wait.kind, w.wait.timeout);
         break;
       }
 
       case "foundationdbcluster":
       case "foundationdbclusters": {
-        this.waitForFdbCluster(w.wait.name, w.wait.timeout);
+        await this.waitForFdbCluster(w.wait.name, w.wait.timeout);
         break;
       }
 
       case "dorisdisaggregatedcluster":
       case "dorisdisaggregatedclusters":
-        this.waitForDoriscluster(w.wait.name, w.wait.timeout);
+        await this.waitForDoriscluster(w.wait.name, w.wait.timeout);
         break;
 
       default: {
@@ -176,23 +217,17 @@ export class KubeRunner extends Runner {
   deleteJob(name: string) {
     const args = this.commonArgs();
     args.push("delete", "jobs", name, "--ignore-not-found");
-    execFileSync(KubeRunner.KUBECTL_BIN, args, {
-      stdio: ["ignore", "inherit", "inherit"],
-    });
+    return this.kubectl(args);
   }
 
   async deploy(step: DeployStep) {
     if (step.object.kind.toLowerCase() === "job") {
-      this.deleteJob(step.object.metadata?.name!);
+      await this.deleteJob(step.object.metadata?.name!);
     }
 
     const args = this.commonArgs();
     args.push("apply", "-f", "-");
-    const manifest = toK8sYaml(step.object);
-    execFileSync(KubeRunner.KUBECTL_BIN, args, {
-      input: manifest,
-      stdio: ["pipe", "inherit", "inherit"],
-    });
+    await this.kubectl(args, toK8sYaml(step.object));
   }
 }
 
@@ -203,7 +238,7 @@ export class KubeDryrunRunner extends KubeRunner {
 
   override async deploy(step: DeployStep) {
     if (step.object.kind.toLowerCase() === "job") {
-      this.deleteJob(step.object.metadata?.name!);
+      await this.deleteJob(step.object.metadata?.name!);
     }
 
     const args = this.commonArgs();
